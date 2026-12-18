@@ -24,12 +24,14 @@ function runChild(command: string, args: string[], signal: AbortSignal, {
 	let failure: Error | undefined;
 	let flushRequested = false;
 	let exited = false;
+	let disposeAfterExit = false;
 	let flushTimer: ReturnType<typeof setTimeout> | undefined;
 	let killTimer: ReturnType<typeof setTimeout> | undefined;
 
 	function fail(error: Error) {
 		if (failure) return;
 		failure = error;
+		requestPipeDisposal();
 		onFailure?.(error);
 	}
 
@@ -54,9 +56,15 @@ function runChild(command: string, args: string[], signal: AbortSignal, {
 		child.stderr.destroy();
 	}
 
-	function abort() {
+	function requestPipeDisposal() {
+		if (disposeAfterExit) return;
+		disposeAfterExit = true;
 		if (exited || child.pid === undefined) disposeStreams();
-		else terminate();
+	}
+
+	function abort() {
+		requestPipeDisposal();
+		if (child.pid !== undefined) terminate();
 	}
 	const done = new Promise<string>((resolve, reject) => {
 		child.stdin.on("error", () => {}); // q can race an already closed FFmpeg.
@@ -72,7 +80,7 @@ function runChild(command: string, args: string[], signal: AbortSignal, {
 		child.on("error", fail);
 		child.once("exit", (code, exitSignal) => {
 			markExited();
-			if (signal.aborted) disposeStreams();
+			if (disposeAfterExit) disposeStreams();
 			// stdout can still emit data after exit. Only a successful requested flush may admit PCM.
 			if (code !== 0) fail(new Error(stderr.trim() || `Exit ${code ?? exitSignal}`));
 			else if (onAudio && !flushRequested) fail(new Error("capture ended unexpectedly (exit code 0)"));
@@ -90,7 +98,9 @@ function runChild(command: string, args: string[], signal: AbortSignal, {
 
 	return {
 		done,
-		flushRecording() {
+		stopRecording(mode: "drain" | "discard") {
+			// Cancel may supersede a normal stop, even after FFmpeg has exited.
+			if (mode === "discard") requestPipeDisposal();
 			if (signal.aborted || flushRequested || exited) return;
 			flushRequested = true;
 			child.stdin.end("q\n");
@@ -103,7 +113,7 @@ type Dictation = {
 	captureState: "listening" | "flushing" | "discarding" | "closed";
 	canceled?: boolean;
 	abort: AbortController;
-	flushRecording?: () => void;
+	stopRecording?: (mode: "drain" | "discard") => void;
 	queue: Buffer[][];
 	worker?: Promise<void>;
 	done: Promise<void>;
@@ -148,7 +158,7 @@ export default function cohereDictation(pi: ExtensionAPI) {
 	function stopListening(dictation: Dictation, ctx: ExtensionContext, mode: "flushing" | "discarding") {
 		if (dictation.captureState !== "closed") dictation.captureState = mode;
 		updateStatus(dictation, ctx);
-		dictation.flushRecording?.();
+		dictation.stopRecording?.(mode === "flushing" ? "drain" : "discard");
 	}
 
 	function discardPending(dictation: Dictation) {
@@ -228,9 +238,9 @@ export default function cohereDictation(pi: ExtensionAPI) {
 					ctx.ui.notify(`Dictation: FFmpeg recording failed: ${errorSummary(error)}. Check ffmpeg, the audio device, and your terminal’s microphone permission.`, "error");
 				},
 			});
-			dictation.flushRecording = capture.flushRecording;
+			dictation.stopRecording = capture.stopRecording;
 			const captureFinished = await capture.done.then(() => true, () => false);
-			dictation.flushRecording = undefined;
+			dictation.stopRecording = undefined;
 			if (captureFinished && acceptingAudio()) chunker.finish();
 			dictation.captureState = "closed";
 			updateStatus(dictation, ctx);

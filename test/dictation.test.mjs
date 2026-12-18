@@ -14,6 +14,16 @@ async function until(check) {
 	}
 }
 
+async function waitForExit(pid) {
+	await until(() => {
+		try { process.kill(pid, 0); } catch (error) {
+			if (error.code === "ESRCH") return true;
+			throw error;
+		}
+		return false;
+	});
+}
+
 async function shutdownWhileOutputIsHeld(f) {
 	const deadline = new AbortController();
 	const stop = async () => {
@@ -123,6 +133,7 @@ async function fixture(t, testMode) {
 		failCapture: () => publish("capture-error", ""),
 		endCapture: () => publish("capture-eof", ""),
 		splitCaptureExit: () => publish("capture-split-exit", ""),
+		holdCaptureOnStop: () => publish("capture-hold-on-stop", ""),
 		lateOutput: (name, data) => publish(`${name}-late`, data),
 		releaseOutput: async (name) => {
 			await publish(`${name}-release`, "");
@@ -351,6 +362,90 @@ test("cancel discards only the partial chunk and finishes in-flight and queued c
 	await assert.rejects(f.output("chunk-3"), { code: "ENOENT" });
 });
 
+test("cancel drains completed chunks and allows restart before inherited stdout closes", async (t) => {
+	const f = await fixture(t, "scripted");
+	await f.f8();
+	await f.feed(pcm(100, 4000), pcm(400), pcm(200, 4000), pcm(400), pcm(300, 4000));
+	await f.waitForOutput("chunk-0");
+	await until(() => f.status.at(-1)?.includes("2 pending"));
+	try {
+		await f.holdCaptureOnStop();
+		await f.command("cancel");
+		await f.waitForOutput("capture-held");
+		await f.lateOutput("capture", pcm(400));
+		await f.waitForOutput("capture-late");
+		await f.reply(0, "first");
+		assert.equal((await f.waitForOutput("chunk-1")).voiced, 3200);
+		await f.reply(1, "second");
+		await f.reply(2, "unwanted partial");
+		await f.finished();
+		assert.deepEqual(f.pastes, ["first", " second"]);
+		assert.deepEqual(f.notifications, []);
+		await assert.rejects(f.output("chunk-2"), { code: "ENOENT" });
+
+		await f.f8();
+		assert.match(f.status.at(-1), /^Dictation: listening/);
+		await f.reply(2, "fresh session");
+		await f.feed(pcm(80, 6000), pcm(400));
+		assert.equal((await f.waitForOutput("chunk-2")).voiced, 1280);
+		await f.f8();
+		await f.finished();
+		assert.deepEqual(f.pastes, ["first", " second", "fresh session"]);
+	} finally {
+		await f.releaseOutput("capture");
+	}
+});
+
+test("cancel supersedes a normal stop after FFmpeg exits but before inherited stdout closes", async (t) => {
+	const f = await fixture(t, "scripted");
+	await f.f8();
+	const { pid } = await f.waitForOutput("capture");
+	await f.feed(pcm(100, 4000), pcm(400), pcm(300, 4000));
+	await f.waitForOutput("chunk-0");
+	try {
+		await f.holdCaptureOnStop();
+		await f.f8();
+		await f.waitForOutput("capture-held");
+		await waitForExit(pid);
+		assert.match(f.status.at(-1), /not listening.*1 pending/);
+		await f.command("cancel");
+		assert.match(f.status.at(-1), /partial chunk discarded/);
+		await f.lateOutput("capture", pcm(400));
+		await f.waitForOutput("capture-late");
+		await f.reply(0, "completed");
+		await f.reply(1, "unwanted partial");
+		await f.finished();
+		assert.deepEqual(f.pastes, ["completed"]);
+		assert.deepEqual(f.notifications, []);
+		await assert.rejects(f.output("chunk-1"), { code: "ENOENT" });
+	} finally {
+		await f.releaseOutput("capture");
+	}
+});
+
+test("normal stop drains trailing PCM written after FFmpeg exits", async (t) => {
+	const f = await fixture(t, "scripted");
+	await f.f8();
+	const { pid } = await f.waitForOutput("capture");
+	try {
+		await f.holdCaptureOnStop();
+		await f.f8();
+		await f.waitForOutput("capture-held");
+		await waitForExit(pid);
+		assert.match(f.status.at(-1), /not listening/);
+		await f.lateOutput("capture", pcm(80, 6000));
+		assert.deepEqual(await f.waitForOutput("capture-late"), { written: true });
+		await assert.rejects(f.output("chunk-0"), { code: "ENOENT" });
+	} finally {
+		await f.releaseOutput("capture");
+	}
+	assert.equal((await f.waitForOutput("chunk-0")).voiced, 1280);
+	await f.reply(0, "trailing audio");
+	await f.finished();
+	assert.deepEqual(f.pastes, ["trailing audio"]);
+	assert.deepEqual(f.notifications, []);
+});
+
 test("capture failure reports the error and drains only completed chunks", async (t) => {
 	const f = await fixture(t, "scripted");
 	await f.f8();
@@ -389,7 +484,7 @@ test("unsolicited FFmpeg exit with code 0 reports capture failure and drains onl
 	await assert.rejects(f.output("chunk-2"), { code: "ENOENT" });
 });
 
-test("unsolicited capture exit rejects trailing PCM before close and preserves the completed backlog", async (t) => {
+test("unsolicited capture exit discards trailing PCM and allows restart before inherited stdout closes", async (t) => {
 	const f = await fixture(t, "scripted");
 	await f.f8();
 	await f.feed(pcm(100, 4000), pcm(400), pcm(200, 4000), pcm(400), pcm(300, 4000));
@@ -401,30 +496,29 @@ test("unsolicited capture exit rejects trailing PCM before close and preserves t
 		assert.match(f.status.at(-1), /2 pending/);
 		await f.f8();
 		assert.match(f.notifications.at(-1).message, /busy/);
+		await f.waitForOutput("capture-held");
 		await f.lateOutput("capture", pcm(400)); // Would complete the partial phrase.
-		assert.deepEqual(await f.waitForOutput("capture-late"), { written: true });
+		await f.waitForOutput("capture-late");
 		await f.reply(0, "first");
 		assert.equal((await f.waitForOutput("chunk-1")).voiced, 3200);
 		await f.reply(1, "second");
 		await f.reply(2, "unwanted partial"); // Let a buggy extra backend finish promptly.
-		await until(() => f.pastes.length >= 2);
-		assert.notEqual(f.status.at(-1), undefined, "cleanup still waits for capture close");
+		await f.finished();
+		assert.deepEqual(f.pastes, ["first", " second"]);
+		assert.deepEqual(f.notifications.filter(({ level }) => level === "error").map(({ message }) => /FFmpeg.*unexpectedly/.test(message)), [true]);
+		await assert.rejects(f.output("chunk-2"), { code: "ENOENT" });
+
+		await f.f8();
+		assert.match(f.status.at(-1), /^Dictation: listening/);
+		await f.reply(2, "fresh session");
+		await f.feed(pcm(80, 6000), pcm(400));
+		assert.equal((await f.waitForOutput("chunk-2")).voiced, 1280);
+		await f.f8();
+		await f.finished();
+		assert.deepEqual(f.pastes, ["first", " second", "fresh session"]);
 	} finally {
 		await f.releaseOutput("capture");
 	}
-	await f.finished();
-	assert.deepEqual(f.pastes, ["first", " second"]);
-	assert.deepEqual(f.notifications.filter(({ level }) => level === "error").map(({ message }) => /FFmpeg.*unexpectedly/.test(message)), [true]);
-	await assert.rejects(f.output("chunk-2"), { code: "ENOENT" });
-
-	await f.f8();
-	assert.match(f.status.at(-1), /^Dictation: listening/);
-	await f.reply(2, "fresh session");
-	await f.feed(pcm(80, 6000), pcm(400));
-	assert.equal((await f.waitForOutput("chunk-2")).voiced, 1280);
-	await f.f8();
-	await f.finished();
-	assert.deepEqual(f.pastes, ["first", " second", "fresh session"]);
 });
 
 test("transcription failure stops capture and discards queued and partial audio", async (t) => {
@@ -513,17 +607,19 @@ test("transcription timeout stops capture before a slow backend exits", async (t
 	await assert.rejects(f.output("chunk-1"), { code: "ENOENT" });
 });
 
-test("shutdown cleans up after FFmpeg exits even while a descendant holds stdout open", async (t) => {
+test("shutdown interrupts a normal stop after FFmpeg exits while a descendant holds stdout open", async (t) => {
 	const f = await fixture(t, "scripted");
 	await f.f8();
+	const { pid } = await f.waitForOutput("capture");
 	await f.feed(pcm(100, 4000), pcm(400), pcm(200, 4000));
 	await f.waitForOutput("chunk-0");
 	await f.reply(0, "completed");
 	await until(() => f.pastes.length === 1);
-	await f.splitCaptureExit();
 	try {
-		await until(() => f.notifications.some(({ message }) => /FFmpeg.*unexpectedly/.test(message)));
+		await f.holdCaptureOnStop();
+		await f.f8();
 		await f.waitForOutput("capture-held");
+		await waitForExit(pid);
 		assert.equal((await f.audioDirectories()).length, 1);
 		const statusCount = f.status.length;
 		const notifications = f.notifications.slice();
@@ -550,13 +646,7 @@ test("shutdown cleans up after the backend exits even while a descendant holds s
 	await f.splitBackendExit(0);
 	try {
 		await f.waitForOutput("backend-0-held");
-		await until(() => {
-			try { process.kill(pid, 0); } catch (error) {
-				if (error.code === "ESRCH") return true;
-				throw error;
-			}
-			return false;
-		});
+		await waitForExit(pid);
 		assert.equal((await f.audioDirectories()).length, 1);
 		const statusCount = f.status.length;
 		await shutdownWhileOutputIsHeld(f);

@@ -80,6 +80,11 @@ if (args.includes("avfoundation")) {
 			if (mode === "no-flush") return;
 			clearInterval(poll);
 			if (mode !== "continuous" && !scripted) flush();
+			const holdOnStop = join(root, "capture-hold-on-stop");
+			if (existsSync(holdOnStop)) {
+				unlinkSync(holdOnStop);
+				holdStdout("capture");
+			}
 			process.stdin.pause();
 		});
 		if (mode === "no-flush") setInterval(() => {}, 1000);
