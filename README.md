@@ -36,9 +36,11 @@ Use these in Pi’s interactive terminal, not in your shell:
 | --- | --- |
 | **F8** | Start listening, or stop listening and finish pending speech. |
 | `/dictate` | Same as F8. Entering a slash command uses the editor, so use F8 when you already have a draft. |
-| `/dictate cancel` | Stop listening and discard pending audio. Text already inserted stays in the draft. |
+| `/dictate cancel` | Stop listening and discard only the current unfinished chunk. Completed chunks, including the one being transcribed, still finish in order. Text already inserted stays in the draft. |
 
-Only one dictation session can run at a time. If the backlog reaches **20 completed chunks**, including the one being transcribed, dictation warns you and stops listening. It finishes those chunks before you can start another session. Any audio beyond that point is discarded. Each backend process has a 90-second timeout.
+Only one dictation session can run at a time. If the backlog reaches **20 completed chunks**, including the one being transcribed, dictation warns you and stops listening. It finishes those chunks before you can start another session. Any audio beyond that point is discarded.
+
+If capture fails (for example, because a microphone disconnects), Pi reports the error, stops listening, and finishes completed chunks. If transcription fails or exceeds its **90-second timeout**, Pi reports the error, stops listening, and discards all pending audio. Neither failure removes text already inserted.
 
 ### Configuration
 
@@ -63,7 +65,7 @@ PI_DICTATION_AUDIO_DEVICE='Built-in Microphone' PI_DICTATION_LANGUAGE=en pi
 
 ### Privacy and limits
 
-After setup, transcription uses the local checkpoint offline. Captured audio waits in memory; the extension writes a WAV in a private temporary directory only for the chunk it transcribes. It removes the WAV after use and cleans up the directory on completion, failure, cancellation, or clean Pi shutdown or reload. A forced quit or a cleanup error may leave the file behind. The extension does not submit the transcript; when you send the draft, it follows Pi’s normal message handling, including any model provider you use.
+After setup, transcription uses the local checkpoint offline. Captured audio waits in memory; the extension writes a WAV in a private temporary directory only for the chunk it transcribes. It removes the WAV after use and cleans up the directory when the session ends. On a clean Pi shutdown or `/reload`, the extension terminates capture and transcription and waits for temporary-file cleanup instead of finishing pending chunks. A forced quit or a cleanup error may leave a temporary WAV behind. The extension does not submit the transcript; when you send the draft, it follows Pi’s normal message handling, including any model provider you use.
 
 ### Model
 

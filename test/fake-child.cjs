@@ -5,6 +5,7 @@ const { dirname, join } = require("node:path");
 const args = process.argv.slice(2);
 const root = process.env.PI_DICTATION_TEST_ROOT;
 const mode = process.env.PI_DICTATION_TEST_MODE;
+const scripted = mode === "scripted" || mode === "scripted-late";
 const record = (name, value) => writeFileSync(join(root, name), JSON.stringify(value));
 
 if (args.includes("avfoundation")) {
@@ -12,6 +13,7 @@ if (args.includes("avfoundation")) {
 		const speech = Buffer.alloc(3358);
 		for (let i = 0; i < speech.length; i += 2) speech.writeInt16LE(4000, i);
 		process.stdout.write(mode === "no-audio" ? Buffer.alloc(3200) : speech);
+		if (mode === "flush-phrase") process.stdout.write(Buffer.alloc(16000));
 	};
 	if (mode === "continuous") {
 		const speech = Buffer.alloc(3200);
@@ -24,21 +26,33 @@ if (args.includes("avfoundation")) {
 		process.exitCode = 1;
 	} else {
 		let next = 0;
-		const poll = mode === "scripted" ? setInterval(() => {
+		const poll = scripted ? setInterval(() => {
 			const file = join(root, `pcm-${next}`);
 			if (existsSync(file)) {
 				next++;
 				process.stdout.write(readFileSync(file));
+			}
+			if (existsSync(join(root, "capture-error"))) {
+				clearInterval(poll);
+				process.stdin.pause();
+				console.error("Audio device disconnected (test fixture)");
+				process.exitCode = 1;
 			}
 		}, 5) : undefined;
 		process.stdin.on("data", (input) => {
 			record("input.json", input.toString());
 			if (mode === "no-flush") return;
 			clearInterval(poll);
-			if (mode !== "continuous" && mode !== "scripted") flush();
+			if (mode !== "continuous" && !scripted) flush();
 			process.stdin.pause();
 		});
 		if (mode === "no-flush") setInterval(() => {}, 1000);
+		if (mode === "scripted-late") process.on("SIGTERM", () => {
+			clearInterval(poll);
+			process.stdin.pause();
+			// Close a partial phrase after shutdown has already requested termination.
+			process.stdout.write(Buffer.alloc(12800), () => record("late-audio.json", true));
+		});
 		record("capture.json", { args, pid: process.pid });
 	}
 } else {
@@ -49,9 +63,10 @@ if (args.includes("avfoundation")) {
 	if (wav.toString("ascii", 0, 4) !== "RIFF" || wav.toString("ascii", 8, 12) !== "WAVE" ||
 		wav.readUInt16LE(22) !== 1 || wav.readUInt32LE(24) !== 16000 || wav.readUInt16LE(34) !== 16 ||
 		wav.readUInt32LE(40) !== bytes - 44) throw new Error("Expected 16 kHz mono PCM WAV");
-	if (mode === "scripted") {
+	if (scripted) {
 		let index = 0;
 		while (existsSync(join(root, `chunk-${index}.json`))) index++;
+		if (mode === "scripted-late") process.on("SIGTERM", () => record(`backend-term-${index}.json`, true));
 		let first = -1;
 		let last = -1;
 		let voiced = 0;
@@ -65,8 +80,16 @@ if (args.includes("avfoundation")) {
 		record(`chunk-${index}.json`, { samples: (bytes - 44) / 2, first, last, voiced, audio, pid: process.pid });
 		const wait = setInterval(() => {
 			const reply = join(root, `reply-${index}.json`);
-			if (!existsSync(reply)) return;
-			console.log(readFileSync(reply, "utf8"));
+			const error = join(root, `backend-error-${index}`);
+			if (existsSync(error)) {
+				console.error(readFileSync(error, "utf8"));
+				process.exitCode = 1;
+			} else if (existsSync(reply)) {
+				const text = readFileSync(reply, "utf8");
+				if (mode === "scripted-late") {
+					process.stdout.write(`${text}\n`, () => record(`backend-output-${index}.json`, true));
+				} else console.log(text);
+			} else return;
 			clearInterval(wait);
 		}, 5);
 	} else if (mode === "transcribing") {

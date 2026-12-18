@@ -57,7 +57,6 @@ function runChild(command: string, args: string[], signal: AbortSignal, onAudio?
 
 	return {
 		done,
-		terminate,
 		flushRecording() {
 			if (signal.aborted || flushTimer !== undefined) return;
 			child.stdin.end("q\n");
@@ -68,6 +67,7 @@ function runChild(command: string, args: string[], signal: AbortSignal, onAudio?
 
 type Dictation = {
 	listening: boolean;
+	discardPartial?: boolean;
 	abort: AbortController;
 	flushRecording?: () => void;
 	queue: Buffer[][];
@@ -80,9 +80,9 @@ function errorSummary(error: unknown) {
 		.replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ").trim().slice(-360);
 }
 
-async function transcribe(audio: string, language: string, signal: AbortSignal) {
+async function transcribe(audio: string, language: string, signal: AbortSignal, onTimeout: () => void) {
 	const backend = runChild(PYTHON, ["-I", "-B", BACKEND, "--audio", audio, "--language", language], signal);
-	const timeout = setTimeout(() => backend.terminate("Local transcription timed out."), TRANSCRIPTION_MS);
+	const timeout = setTimeout(onTimeout, TRANSCRIPTION_MS);
 	try {
 		const response = await backend.done;
 		let result: unknown;
@@ -106,13 +106,20 @@ export default function cohereDictation(pi: ExtensionAPI) {
 		const state = dictation.listening ? "listening" : "not listening";
 		const work = dictation.queue.length ? `transcribing locally (${dictation.queue.length} pending)…`
 			: dictation.listening ? "F8 to stop" : "finishing audio…";
-		ctx.ui.setStatus(STATUS, `Dictation: ${state} • ${work}`);
+		const canceled = dictation.discardPartial ? " • partial chunk discarded" : "";
+		ctx.ui.setStatus(STATUS, `Dictation: ${state}${canceled} • ${work}`);
 	}
 
 	function stopListening(dictation: Dictation, ctx: ExtensionContext) {
 		dictation.listening = false;
 		updateStatus(dictation, ctx);
 		dictation.flushRecording?.();
+	}
+
+	function discardPending(dictation: Dictation) {
+		dictation.listening = false;
+		dictation.queue.length = 0;
+		dictation.abort.abort();
 	}
 
 	async function runDictation(dictation: Dictation, ctx: ExtensionContext) {
@@ -131,12 +138,20 @@ export default function cohereDictation(pi: ExtensionAPI) {
 			const device = process.env.PI_DICTATION_AUDIO_DEVICE?.trim() || "default";
 			const language = process.env.PI_DICTATION_LANGUAGE?.trim() || "auto";
 			let inserted = false;
+			function failTranscription(error: unknown) {
+				if (signal.aborted) return;
+				discardPending(dictation);
+				ctx.ui.setStatus(STATUS, "Dictation: not listening • discarding pending audio…");
+				ctx.ui.notify(`Dictation: ${errorSummary(error)}`, "error");
+			}
 			async function drain() {
 				try {
 					while (dictation.queue.length && !signal.aborted) {
 						await writeFile(audio, wav(dictation.queue[0]), { mode: 0o600 });
 						signal.throwIfAborted();
-						const text = await transcribe(audio, language, signal);
+						const text = await transcribe(audio, language, signal, () => {
+							failTranscription("Local transcription timed out.");
+						});
 						try {
 							await rm(audio, { force: true });
 						} catch (error) {
@@ -151,8 +166,7 @@ export default function cohereDictation(pi: ExtensionAPI) {
 						updateStatus(dictation, ctx);
 					}
 				} catch (error) {
-					if (!signal.aborted) ctx.ui.notify(`Dictation: ${errorSummary(error)}`, "error");
-					dictation.abort.abort();
+					failTranscription(error);
 				} finally {
 					dictation.worker = undefined;
 				}
@@ -174,7 +188,7 @@ export default function cohereDictation(pi: ExtensionAPI) {
 				"-f", "avfoundation", "-i", `none:${device}`, "-vn", "-ac", "1", "-ar", "16000",
 				"-c:a", "pcm_s16le", "-flush_packets", "1", "-f", "s16le", "pipe:1",
 			], signal, (data) => {
-				if (acceptingAudio && !signal.aborted) chunker.write(data);
+				if (acceptingAudio && !dictation.discardPartial && !signal.aborted) chunker.write(data);
 			});
 			dictation.flushRecording = capture.flushRecording;
 			const captureFinished = await capture.done.then(() => true, (error) => {
@@ -183,7 +197,7 @@ export default function cohereDictation(pi: ExtensionAPI) {
 			});
 			dictation.flushRecording = undefined;
 			dictation.listening = false;
-			if (captureFinished && acceptingAudio && !signal.aborted) chunker.finish();
+			if (captureFinished && acceptingAudio && !dictation.discardPartial && !signal.aborted) chunker.finish();
 			updateStatus(dictation, ctx);
 		} catch (error) {
 			if (!signal.aborted) ctx.ui.notify(`Dictation: ${errorSummary(error)}`, "error");
@@ -220,15 +234,15 @@ export default function cohereDictation(pi: ExtensionAPI) {
 
 	pi.registerShortcut("f8", { description: "Start/stop local dictation", handler: async (ctx) => toggle(ctx) });
 	pi.registerCommand("dictate", {
-		description: "Start/stop local dictation or /dictate cancel to discard pending audio",
+		description: "Start/stop local dictation; /dictate cancel discards only the partial chunk and finishes completed chunks",
 		handler: async (args, ctx) => {
 			if (shuttingDown || ctx.mode !== "tui") return;
 			switch (args.trim()) {
 				case "": toggle(ctx); break;
 				case "cancel":
-					if (active) {
-						ctx.ui.setStatus(STATUS, "Dictation: discarding pending audio…");
-						active.abort.abort();
+					if (active && !active.abort.signal.aborted) {
+						active.discardPartial = true;
+						stopListening(active, ctx);
 					} else ctx.ui.notify("No dictation is active.", "info");
 					break;
 				default: ctx.ui.notify("Usage: /dictate [cancel]", "warning");
@@ -237,7 +251,9 @@ export default function cohereDictation(pi: ExtensionAPI) {
 	});
 	pi.on("session_shutdown", async () => {
 		shuttingDown = true;
-		active?.abort.abort();
-		await active?.done;
+		if (active) {
+			discardPending(active);
+			await active.done;
+		}
 	});
 }
