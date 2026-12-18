@@ -20,6 +20,7 @@ function runChild(command: string, args: string[], signal: AbortSignal, onAudio?
 	let stdout = "";
 	let stderr = "";
 	let failure: Error | undefined;
+	let flushRequested = false;
 	let flushTimer: ReturnType<typeof setTimeout> | undefined;
 	let killTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -43,6 +44,10 @@ function runChild(command: string, args: string[], signal: AbortSignal, onAudio?
 			stderr = (stderr + text).slice(-4096);
 		});
 		child.on("error", (error) => { failure ??= error; });
+		if (onAudio) child.once("exit", (code) => {
+			// A stop requested while stdout is still draining cannot explain an earlier exit.
+			if (code === 0 && !flushRequested) failure ??= new Error("capture ended unexpectedly (exit code 0)");
+		});
 		child.once("close", (code, exitSignal) => {
 			signal.removeEventListener("abort", abort);
 			clearTimeout(flushTimer);
@@ -58,7 +63,8 @@ function runChild(command: string, args: string[], signal: AbortSignal, onAudio?
 	return {
 		done,
 		flushRecording() {
-			if (signal.aborted || flushTimer !== undefined) return;
+			if (signal.aborted || flushRequested) return;
+			flushRequested = true;
 			child.stdin.end("q\n");
 			flushTimer = setTimeout(() => terminate("FFmpeg did not finish writing audio."), FLUSH_MS);
 		},

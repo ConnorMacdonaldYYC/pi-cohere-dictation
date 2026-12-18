@@ -104,6 +104,7 @@ async function fixture(t, testMode) {
 		feed: (...pieces) => publish(`pcm-${next++}`, Buffer.concat(pieces)),
 		reply: (index, text) => publish(`reply-${index}.json`, JSON.stringify({ text })),
 		failCapture: () => publish("capture-error", ""),
+		endCapture: () => publish("capture-eof", ""),
 		failBackend: (index) => publish(`backend-error-${index}`, "Model unavailable (test fixture)"),
 		f8: () => shortcuts.get("f8")(ctx),
 		command: (args) => commands.get("dictate").handler(args, ctx),
@@ -337,6 +338,24 @@ test("capture failure reports the error and drains only completed chunks", async
 	await f.reply(1, "second");
 	await f.finished();
 	assert.deepEqual(f.pastes, ["first", " second"]);
+	await assert.rejects(f.output("chunk-2"), { code: "ENOENT" });
+});
+
+test("unsolicited FFmpeg exit with code 0 reports capture failure and drains only completed chunks", async (t) => {
+	const f = await fixture(t, "scripted");
+	await f.f8();
+	await f.feed(pcm(100, 4000), pcm(400), pcm(200, 4000), pcm(400), pcm(300, 4000));
+	await f.waitForOutput("chunk-0");
+	await f.endCapture();
+	await until(() => f.status.at(-1)?.includes("not listening"));
+	await f.reply(0, "first");
+	await f.reply(1, "second");
+	await f.reply(2, "partial"); // Let a buggy extra transcription finish rather than timing out.
+	await f.finished();
+	assert.deepEqual(f.pastes, ["first", " second"]);
+	assert.equal(f.notifications.length, 1);
+	assert.equal(f.notifications[0].level, "error");
+	assert.match(f.notifications[0].message, /FFmpeg.*unexpectedly/);
 	await assert.rejects(f.output("chunk-2"), { code: "ENOENT" });
 });
 

@@ -32,11 +32,14 @@ if (args.includes("avfoundation")) {
 				next++;
 				process.stdout.write(readFileSync(file));
 			}
-			if (existsSync(join(root, "capture-error"))) {
+			const failed = existsSync(join(root, "capture-error"));
+			if (failed || existsSync(join(root, "capture-eof"))) {
 				clearInterval(poll);
 				process.stdin.pause();
-				console.error("Audio device disconnected (test fixture)");
-				process.exitCode = 1;
+				if (failed) {
+					console.error("Audio device disconnected (test fixture)");
+					process.exitCode = 1;
+				}
 			}
 		}, 5) : undefined;
 		process.stdin.on("data", (input) => {
