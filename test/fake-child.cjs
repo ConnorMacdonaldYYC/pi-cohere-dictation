@@ -75,24 +75,40 @@ if (args.includes("avfoundation")) {
 				}
 			}
 		}, 5) : undefined;
-		process.stdin.on("data", (input) => {
-			record("input.json", input.toString());
-			if (mode === "no-flush") return;
-			clearInterval(poll);
-			if (mode !== "continuous" && !scripted) flush();
+		const maybeHoldStdout = () => {
 			const holdOnStop = join(root, "capture-hold-on-stop");
 			if (existsSync(holdOnStop)) {
 				unlinkSync(holdOnStop);
 				holdStdout("capture");
 			}
+		};
+		process.stdin.on("data", (input) => {
+			record("input.json", input.toString());
+			if (mode === "no-flush") return;
+			clearInterval(poll);
+			if (mode !== "continuous" && !scripted) flush();
+			maybeHoldStdout();
 			process.stdin.pause();
 		});
 		if (mode === "no-flush") setInterval(() => {}, 1000);
-		if (mode === "scripted-late") process.on("SIGTERM", () => {
+		if (mode === "flush-phrase") process.on("SIGTERM", () => {
+			process.stdin.pause();
+			flush();
+		});
+		if (scripted) process.on("SIGTERM", () => {
 			clearInterval(poll);
 			process.stdin.pause();
+			maybeHoldStdout();
+			// Simulate an intentional FFmpeg signal exit; it need not have code 0.
+			process.exitCode = 255;
+			if (existsSync(join(root, "capture-hold-on-term"))) {
+				const wait = setInterval(() => {
+					if (existsSync(join(root, "capture-release-term"))) clearInterval(wait);
+				}, 5);
+			}
 			// Close a partial phrase after shutdown has already requested termination.
-			process.stdout.write(Buffer.alloc(12800), () => record("late-audio.json", true));
+			if (mode === "scripted-late") process.stdout.write(Buffer.alloc(12800), () => record("late-audio.json", true));
+			record("capture-term.json", true);
 		});
 		record("capture.json", { args, pid: process.pid });
 	}

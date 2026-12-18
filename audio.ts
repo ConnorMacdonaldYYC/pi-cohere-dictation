@@ -1,6 +1,8 @@
-const SAMPLE_RATE = 16_000;
+export const PCM = { sampleRate: 16_000, channels: 1, bytesPerSample: 2, rawFormat: "s16le" } as const;
+const BLOCK_ALIGN = PCM.channels * PCM.bytesPerSample;
+const BYTE_RATE = PCM.sampleRate * BLOCK_ALIGN;
 const FRAME_MS = 20;
-const FRAME_BYTES = SAMPLE_RATE * FRAME_MS / 1000 * 2;
+const FRAME_BYTES = BYTE_RATE * FRAME_MS / 1000;
 const PAUSE_FRAMES = 400 / FRAME_MS;
 const MAX_PHRASE_FRAMES = 15_000 / FRAME_MS;
 const PADDING_FRAMES = 100 / FRAME_MS;
@@ -8,11 +10,11 @@ const SPEECH_RMS = 500;
 
 function hasSpeech(frame: Buffer) {
 	let energy = 0;
-	for (let offset = 0; offset < frame.length; offset += 2) {
+	for (let offset = 0; offset < frame.length; offset += PCM.bytesPerSample) {
 		const sample = frame.readInt16LE(offset);
 		energy += sample * sample;
 	}
-	return energy >= SPEECH_RMS ** 2 * (frame.length / 2);
+	return energy >= SPEECH_RMS ** 2 * (frame.length / PCM.bytesPerSample);
 }
 
 export class Chunker {
@@ -42,7 +44,7 @@ export class Chunker {
 				continue;
 			}
 			this.frames.push(frame);
-			// A brief hesitation is part of the phrase, not a way to extend it indefinitely.
+			// Elapsed phrase time starts at speech onset and includes quiet frames, but not leading padding.
 			this.phraseFrames++;
 			if (this.quiet === PAUSE_FRAMES || this.phraseFrames === MAX_PHRASE_FRAMES) {
 				this.padding = this.frames.slice(-PADDING_FRAMES);
@@ -57,7 +59,7 @@ export class Chunker {
 	}
 
 	finish() {
-		const tail = this.remainder.subarray(0, this.remainder.length & ~1);
+		const tail = this.remainder.subarray(0, this.remainder.length - this.remainder.length % BLOCK_ALIGN);
 		if (tail.length && hasSpeech(tail)) {
 			if (!this.frames.length) this.frames = this.padding.splice(0);
 			this.frames.push(tail);
@@ -79,11 +81,11 @@ export function wav(frames: Buffer[]) {
 	header.write("WAVEfmt ", 8);
 	header.writeUInt32LE(16, 16); // PCM format header length
 	header.writeUInt16LE(1, 20); // PCM
-	header.writeUInt16LE(1, 22); // mono
-	header.writeUInt32LE(SAMPLE_RATE, 24);
-	header.writeUInt32LE(SAMPLE_RATE * 2, 28);
-	header.writeUInt16LE(2, 32); // block alignment
-	header.writeUInt16LE(16, 34); // bits per sample
+	header.writeUInt16LE(PCM.channels, 22);
+	header.writeUInt32LE(PCM.sampleRate, 24);
+	header.writeUInt32LE(BYTE_RATE, 28);
+	header.writeUInt16LE(BLOCK_ALIGN, 32);
+	header.writeUInt16LE(PCM.bytesPerSample * 8, 34);
 	header.write("data", 36);
 	header.writeUInt32LE(length, 40);
 	return Buffer.concat([header, ...frames], header.length + length);

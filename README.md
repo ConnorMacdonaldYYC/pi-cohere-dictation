@@ -10,7 +10,7 @@ Add speech to text dictation to your pi harness. Runs with a local trnascription
 
 ## How
 
-FFmpeg captures microphone audio continuously using macOS AVFoundation. A chunk ends after 400 ms of detected silence or when a phrase reaches 15 seconds. Silence alone produces no chunks. Detection uses sound level, so background noise or very quiet speech can affect splits. Small amounts of audio around the boundaries help avoid clipping, but can occasionally repeat a word. A local Python process transcribes each chunk in order, and Pi prefixes each subsequent nonempty transcript with a space. Setup downloads the model; dictation itself works offline.
+FFmpeg captures microphone audio continuously using macOS AVFoundation. A chunk ends at whichever comes first: 400 ms of detected silence after speech, or 15 seconds elapsed since the phrase began. The 15-second cap includes short pauses under 400 ms but excludes leading silence and any overlap from the previous chunk. Silence alone produces no chunks. Detection uses sound level, so background noise or very quiet speech can affect splits. Small amounts of audio around the boundaries help avoid clipping, but can occasionally repeat a word. A local Python process transcribes each chunk in order, and Pi prefixes each subsequent nonempty transcript with a space. Setup downloads the model; dictation itself works offline.
 
 ### Quickstart
 
@@ -38,7 +38,7 @@ Use these in Pi’s interactive terminal, not in your shell:
 | `/dictate` | Same as F8. Entering a slash command uses the editor, so use F8 when you already have a draft. |
 | `/dictate cancel` | Stop listening and discard only the current unfinished chunk. Completed chunks, including the one being transcribed, still finish in order. Text already inserted stays in the draft. |
 
-Only one dictation session can run at a time. If the backlog reaches **20 completed chunks**, including the one being transcribed, dictation warns you and stops listening. It finishes those chunks before you can start another session. Any audio beyond that point is discarded.
+Only one dictation session can run at a time. If the backlog reaches **20 completed chunks**, including the one being transcribed, dictation warns you and stops listening. It finishes those chunks before you can start another session. Any audio beyond that point is discarded. When you cancel or the backlog fills, the footer shows “stopping microphone” until capture exits.
 
 If capture fails (for example, because a microphone disconnects), Pi reports the error, stops listening, and finishes completed chunks. If transcription fails or exceeds its **90-second timeout**, Pi reports the error, stops listening, and discards all pending audio. Neither failure removes text already inserted.
 
