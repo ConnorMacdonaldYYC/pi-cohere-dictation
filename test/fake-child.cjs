@@ -14,14 +14,19 @@ const record = (name, value) => writeFileSync(join(root, name), JSON.stringify(v
 if (args[0] === "--hold-stdout") {
 	const name = args[1];
 	let wrote = false;
+	process.stdout.on("error", () => {}); // The parent can discard its end of the pipe before a late write.
+	record(`${name}-held.json`, true);
 	const deadline = Date.now() + 15_000;
 	const poll = setInterval(() => {
 		const file = join(root, `${name}-late`);
 		if (!wrote && existsSync(file)) {
 			wrote = true;
-			process.stdout.write(readFileSync(file), () => record(`${name}-late.json`, true));
+			process.stdout.write(readFileSync(file), (error) => record(`${name}-late.json`, { written: !error }));
 		}
-		if (existsSync(join(root, `${name}-release`)) || Date.now() >= deadline) clearInterval(poll);
+		if (existsSync(join(root, `${name}-release`))) {
+			record(`${name}-released.json`, true);
+			clearInterval(poll);
+		} else if (Date.now() >= deadline) clearInterval(poll);
 	}, 5);
 	return;
 }
@@ -115,6 +120,8 @@ if (args.includes("avfoundation")) {
 			if (existsSync(join(root, `backend-overflow-${index}`))) {
 				holdStdout(`backend-${index}`);
 				process.stdout.write("x".repeat(128_001));
+			} else if (existsSync(join(root, `backend-split-exit-${index}`))) {
+				holdStdout(`backend-${index}`);
 			} else if (existsSync(error)) {
 				console.error(readFileSync(error, "utf8"));
 				process.exitCode = 1;

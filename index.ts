@@ -47,7 +47,17 @@ function runChild(command: string, args: string[], signal: AbortSignal, {
 		killTimer = setTimeout(() => child.kill("SIGKILL"), KILL_MS);
 	}
 
-	const abort = () => terminate();
+	// Descendants can hold the pipes open after the direct child has exited.
+	function disposeStreams() {
+		child.stdin.destroy();
+		child.stdout.destroy();
+		child.stderr.destroy();
+	}
+
+	function abort() {
+		if (exited || child.pid === undefined) disposeStreams();
+		else terminate();
+	}
 	const done = new Promise<string>((resolve, reject) => {
 		child.stdin.on("error", () => {}); // q can race an already closed FFmpeg.
 		if (onAudio) child.stdout.on("data", onAudio);
@@ -62,6 +72,7 @@ function runChild(command: string, args: string[], signal: AbortSignal, {
 		child.on("error", fail);
 		child.once("exit", (code, exitSignal) => {
 			markExited();
+			if (signal.aborted) disposeStreams();
 			// stdout can still emit data after exit. Only a successful requested flush may admit PCM.
 			if (code !== 0) fail(new Error(stderr.trim() || `Exit ${code ?? exitSignal}`));
 			else if (onAudio && !flushRequested) fail(new Error("capture ended unexpectedly (exit code 0)"));
