@@ -2,7 +2,7 @@
 
 ## Why
 
-When typing a long Pi prompt interrupts your train of thought, say the next part instead. Dictation puts your words into the draft you already started, right at the cursor. You can fix the transcript before sending it, and the audio stays on your Mac.
+Add speech to text dictation to your pi harness. Runs with a local trnascription model so your data does not leave you deivce and the transcription does not waste your tokens.
 
 ## What
 
