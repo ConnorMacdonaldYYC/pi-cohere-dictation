@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-const { writeFileSync, readFileSync } = require("node:fs");
-const { join } = require("node:path");
+const { existsSync, statSync, writeFileSync, readFileSync } = require("node:fs");
+const { dirname, join } = require("node:path");
 
 const args = process.argv.slice(2);
 const root = process.env.PI_DICTATION_TEST_ROOT;
@@ -8,29 +8,68 @@ const mode = process.env.PI_DICTATION_TEST_MODE;
 const record = (name, value) => writeFileSync(join(root, name), JSON.stringify(value));
 
 if (args.includes("avfoundation")) {
-	const audio = args.at(-1);
-	const flush = () => writeFileSync(audio, Buffer.alloc(mode === "no-audio" ? 78 : 512));
+	const flush = () => {
+		const speech = Buffer.alloc(3358);
+		for (let i = 0; i < speech.length; i += 2) speech.writeInt16LE(4000, i);
+		process.stdout.write(mode === "no-audio" ? Buffer.alloc(3200) : speech);
+	};
+	if (mode === "continuous") {
+		const speech = Buffer.alloc(3200);
+		for (let i = 0; i < speech.length; i += 2) speech.writeInt16LE(4000, i);
+		process.stdout.write(Buffer.concat([speech, Buffer.alloc(12800)]));
+	}
 	if (mode === "recording-error") {
-		record("capture.json", { args, audio, pid: process.pid });
+		record("capture.json", { args, pid: process.pid });
 		console.error("Microphone permission denied (test fixture)");
 		process.exitCode = 1;
-	} else if (mode === "capture-limit") {
-		record("capture.json", { args, audio, pid: process.pid });
-		flush();
 	} else {
+		let next = 0;
+		const poll = mode === "scripted" ? setInterval(() => {
+			const file = join(root, `pcm-${next}`);
+			if (existsSync(file)) {
+				next++;
+				process.stdout.write(readFileSync(file));
+			}
+		}, 5) : undefined;
 		process.stdin.on("data", (input) => {
 			record("input.json", input.toString());
 			if (mode === "no-flush") return;
-			flush();
+			clearInterval(poll);
+			if (mode !== "continuous" && mode !== "scripted") flush();
 			process.stdin.pause();
 		});
 		if (mode === "no-flush") setInterval(() => {}, 1000);
-		record("capture.json", { args, audio, pid: process.pid });
+		record("capture.json", { args, pid: process.pid });
 	}
 } else {
 	const audio = args[args.indexOf("--audio") + 1];
-	const bytes = readFileSync(audio).length;
-	if (mode === "transcribing") {
+	const wav = readFileSync(audio);
+	const bytes = wav.length;
+	const dirMode = statSync(dirname(audio)).mode & 0o777;
+	if (wav.toString("ascii", 0, 4) !== "RIFF" || wav.toString("ascii", 8, 12) !== "WAVE" ||
+		wav.readUInt16LE(22) !== 1 || wav.readUInt32LE(24) !== 16000 || wav.readUInt16LE(34) !== 16 ||
+		wav.readUInt32LE(40) !== bytes - 44) throw new Error("Expected 16 kHz mono PCM WAV");
+	if (mode === "scripted") {
+		let index = 0;
+		while (existsSync(join(root, `chunk-${index}.json`))) index++;
+		let first = -1;
+		let last = -1;
+		let voiced = 0;
+		for (let offset = 44; offset < bytes; offset += 2) {
+			if (wav.readInt16LE(offset) === 0) continue;
+			const sample = (offset - 44) / 2;
+			if (first < 0) first = sample;
+			last = sample;
+			voiced++;
+		}
+		record(`chunk-${index}.json`, { samples: (bytes - 44) / 2, first, last, voiced, audio, pid: process.pid });
+		const wait = setInterval(() => {
+			const reply = join(root, `reply-${index}.json`);
+			if (!existsSync(reply)) return;
+			console.log(readFileSync(reply, "utf8"));
+			clearInterval(wait);
+		}, 5);
+	} else if (mode === "transcribing") {
 		process.on("SIGTERM", () => {});
 		setInterval(() => {}, 1000);
 	} else if (mode === "backend-error") {
@@ -41,5 +80,5 @@ if (args.includes("avfoundation")) {
 	} else {
 		console.log(JSON.stringify({ text: "\x00 add dictated words\x1b\r\n" }));
 	}
-	record("backend.json", { args, audio, bytes, pid: process.pid });
+	record("backend.json", { args, audio, bytes, dirMode, pid: process.pid });
 }

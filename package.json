@@ -10,7 +10,7 @@
     "url": "git+https://github.com/ConnorMacdonaldYYC/pi-cohere-dictation.git"
   },
   "keywords": ["pi-package", "dictation", "mlx"],
-  "files": ["index.ts", "pyproject.toml", "setup.sh", "transcribe.py", "uv.lock"],
+  "files": ["index.ts", "audio.ts", "pyproject.toml", "setup.sh", "transcribe.py", "uv.lock"],
   "scripts": {
     "test": "node --test test/dictation.test.mjs"
   },

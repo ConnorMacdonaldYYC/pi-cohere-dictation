@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmod, copyFile, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink } from "node:fs/promises";
+import { chmod, copyFile, mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -7,11 +7,17 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 
 async function until(check) {
-	const end = Date.now() + 5000;
+	const end = performance.now() + 10000;
 	while (!(await check())) {
-		assert.ok(Date.now() < end, "Timed out waiting for dictation");
+		assert.ok(performance.now() < end, "Timed out waiting for dictation");
 		await sleep(10);
 	}
+}
+
+function pcm(milliseconds, amplitude = 0) {
+	const data = Buffer.alloc(milliseconds * 32);
+	for (let offset = 0; offset < data.length; offset += 2) data.writeInt16LE(amplitude, offset);
+	return data;
 }
 
 async function fixture(t, testMode) {
@@ -54,6 +60,7 @@ async function fixture(t, testMode) {
 	await symlink(fake, python);
 	const entry = join(root, "index.ts");
 	await copyFile(new URL("../index.ts", import.meta.url), entry);
+	await copyFile(new URL("../audio.ts", import.meta.url), join(root, "audio.ts"));
 	Object.assign(process.env, env);
 	const { default: register } = await import(pathToFileURL(entry).href);
 	register({
@@ -86,8 +93,16 @@ async function fixture(t, testMode) {
 		});
 		return result;
 	};
+	let next = 0;
+	const publish = async (name, value) => {
+		const path = join(root, name);
+		await writeFile(`${path}.tmp`, value);
+		await rename(`${path}.tmp`, path);
+	};
 	return {
 		ctx, draft, status, notifications, pastes,
+		feed: (...pieces) => publish(`pcm-${next++}`, Buffer.concat(pieces)),
+		reply: (index, text) => publish(`reply-${index}.json`, JSON.stringify({ text })),
 		f8: () => shortcuts.get("f8")(ctx),
 		command: (args) => commands.get("dictate")(args, ctx),
 		shutdown: () => events.get("session_shutdown")(),
@@ -99,21 +114,20 @@ async function fixture(t, testMode) {
 	};
 }
 
-test("F8 starts AVFoundation and stops with q; the flushed WAV becomes an editable cursor insertion only", async (t) => {
+test("F8 stops capture and transcribes the final partial phrase, including samples flushed on stop", async (t) => {
 	const f = await fixture(t, "success");
 	await f.f8();
-	assert.match(f.status.at(-1), /recording/);
+	assert.match(f.status.at(-1), /listening/);
 	const capture = await f.waitForOutput("capture");
 	assert.equal(capture.args[capture.args.indexOf("-i") + 1], "none:default");
-	assert.equal(capture.args[capture.args.indexOf("-t") + 1], "60");
-	assert.equal((await stat(dirname(capture.audio))).mode & 0o777, 0o700);
+	assert.ok(!capture.args.includes("-t"));
 	assert.deepEqual(f.pastes, []);
 	await f.f8();
 	await f.finished();
 	assert.equal(await f.output("input"), "q\n");
 	const backend = await f.output("backend");
-	assert.equal(backend.audio, capture.audio);
-	assert.equal(backend.bytes, 512);
+	assert.equal(backend.dirMode, 0o700);
+	assert.equal(backend.bytes, 3402);
 	assert.equal(backend.args.at(-1), "auto");
 	assert.ok(f.status.some((value) => value?.includes("transcribing locally")));
 	assert.deepEqual(f.pastes, ["add dictated words"]);
@@ -121,24 +135,126 @@ test("F8 starts AVFoundation and stops with q; the flushed WAV becomes an editab
 	assert.deepEqual(f.notifications, []);
 });
 
-test("/dictate uses the environment overrides, and transcription runs when FFmpeg reaches its limit", async (t) => {
-	const f = await fixture(t, "capture-limit");
+test("/dictate toggles and uses the environment overrides", async (t) => {
+	const f = await fixture(t, "success");
 	process.env.PI_DICTATION_AUDIO_DEVICE = "Built-in Microphone";
 	process.env.PI_DICTATION_LANGUAGE = "en";
 	await f.command("");
+	const { args } = await f.waitForOutput("capture");
+	await f.command("");
 	await f.finished();
-	const { args } = await f.output("capture");
 	assert.equal(args[args.indexOf("-i") + 1], "none:Built-in Microphone");
 	assert.equal((await f.output("backend")).args.at(-1), "en");
 	assert.deepEqual(f.pastes, ["add dictated words"]);
 });
 
+test("a phrase is inserted after a pause while the microphone keeps listening", async (t) => {
+	const f = await fixture(t, "continuous");
+	await f.f8();
+	const { pid } = await f.waitForOutput("capture");
+	await until(() => f.pastes.length === 1);
+	assert.deepEqual(f.pastes, ["add dictated words"]);
+	assert.ok(f.status.at(-1)?.includes("listening"));
+	await assert.rejects(readFile((await f.output("backend")).audio), { code: "ENOENT" });
+	assert.doesNotThrow(() => process.kill(pid, 0));
+	await f.f8();
+	await f.finished();
+	assert.equal(await f.output("input"), "q\n");
+	assert.deepEqual(f.pastes, ["add dictated words"]);
+});
+
+test("speech resuming before 400 ms stays together; exactly 400 ms ends it with modest padding", async (t) => {
+	const f = await fixture(t, "scripted");
+	await f.f8();
+	await f.feed(pcm(1000), pcm(100, 4000), pcm(399), pcm(101, 4000), pcm(400));
+	const { first, last, voiced, samples } = await f.waitForOutput("chunk-0");
+	assert.deepEqual({ first, last, voiced, samples }, {
+		first: 1600, last: 11199, voiced: 3216, samples: 12800,
+	});
+	await f.reply(0, "kept together");
+	await f.feed(pcm(2000));
+	await f.f8();
+	await f.finished();
+	assert.deepEqual(f.pastes, ["kept together"]);
+});
+
+test("15 seconds of speech splits exactly, overlapping a little audio without emitting padding alone", async (t) => {
+	const f = await fixture(t, "scripted");
+	await f.f8();
+	const sustained = pcm(15000, 4000);
+	await f.feed(sustained.subarray(0, -31)); // Split stdout mid-sample.
+	await f.feed(sustained.subarray(-31));
+	assert.equal((await f.waitForOutput("chunk-0")).samples, 240000);
+	await f.reply(0, "first");
+	await f.feed(pcm(15000, 6000));
+	const second = await f.waitForOutput("chunk-1");
+	assert.equal(second.samples, 241600);
+	assert.equal(second.voiced, 241600);
+	await f.reply(1, "second");
+	await f.feed(pcm(400));
+	await f.f8();
+	await f.finished();
+	assert.deepEqual(f.pastes, ["first", " second"]);
+	await assert.rejects(f.output("chunk-2"), { code: "ENOENT" });
+});
+
+test("slow transcription doesn't stop capture; only nonempty results count for spacing at the current cursor", async (t) => {
+	const f = await fixture(t, "scripted");
+	await f.f8();
+	const capture = await f.waitForOutput("capture");
+	await f.feed(pcm(100, 4000), pcm(400));
+	await f.waitForOutput("chunk-0");
+	assert.match(f.status.at(-1), /listening.*transcribing/);
+	await f.feed(pcm(200, 4000), pcm(400), pcm(300, 4000), pcm(400), pcm(80, 4000));
+	assert.doesNotThrow(() => process.kill(capture.pid, 0));
+	await f.reply(0, " \x1b ");
+	assert.equal((await f.waitForOutput("chunk-1")).voiced, 3200);
+	await f.reply(1, "\x00first\x1b\r\n");
+	await f.waitForOutput("chunk-2");
+	assert.deepEqual(f.pastes, ["first"]);
+	await f.f8();
+	await f.waitForOutput("input");
+	await f.f8();
+	assert.ok(f.notifications.some(({ message }) => /busy/.test(message)));
+	f.draft.cursor = f.draft.text.length;
+	await f.reply(2, "second");
+	assert.equal((await f.waitForOutput("chunk-3")).voiced, 1280);
+	f.draft.cursor = 0;
+	await f.reply(3, "last");
+	await f.finished();
+	assert.deepEqual(f.pastes, ["first", " second", " last"]);
+	assert.equal(f.draft.text, " lastbefore first after second");
+});
+
+test("backlog stops capture at exactly 20 completed chunks including the blocked backend", async (t) => {
+	const f = await fixture(t, "scripted");
+	await f.f8();
+	await f.feed(pcm(100, 4000), pcm(400));
+	await f.waitForOutput("chunk-0");
+	const phrase = Buffer.concat([pcm(100, 4000), pcm(400)]);
+	await f.feed(...Array(21).fill(phrase), pcm(200, 4000));
+	assert.equal(await f.waitForOutput("input"), "q\n");
+	assert.ok(f.notifications.some(({ message, level }) => level === "warning" && /20/.test(message)));
+	await f.command("");
+	assert.ok(f.notifications.some(({ message }) => /busy/.test(message)));
+	for (let index = 0; index < 20; index++) {
+		assert.equal((await f.waitForOutput(`chunk-${index}`)).voiced, 1600);
+		await f.reply(index, `chunk ${index + 1}`);
+	}
+	await f.finished();
+	assert.equal(f.pastes.length, 20);
+	assert.equal(f.pastes.at(-1), " chunk 20");
+	await assert.rejects(f.output("chunk-20"), { code: "ENOENT" });
+});
+
 test("non-TUI handlers never start recording or touch the UI", async (t) => {
 	const f = await fixture(t, "success");
-	f.ctx.mode = "rpc";
-	await f.f8();
-	await f.command("");
-	await f.command("cancel");
+	for (const mode of ["rpc", "print"]) {
+		f.ctx.mode = mode;
+		await f.f8();
+		await f.command("");
+		await f.command("cancel");
+	}
 	assert.deepEqual(f.status, []);
 	assert.deepEqual(f.notifications, []);
 	await assert.rejects(f.output("capture"), { code: "ENOENT" });
@@ -199,21 +315,44 @@ test("session shutdown kills a stuck backend and awaits cleanup, and can be call
 	assert.deepEqual(f.notifications, []);
 });
 
+test("shutdown while listening stops both processes without inserting pending speech", async (t) => {
+	const f = await fixture(t, "scripted");
+	await f.f8();
+	const capture = await f.waitForOutput("capture");
+	await f.feed(pcm(100, 4000), pcm(400), pcm(200, 4000), pcm(400));
+	const backend = await f.waitForOutput("chunk-0");
+	await f.shutdown();
+	await f.finished();
+	assert.throws(() => process.kill(capture.pid, 0), { code: "ESRCH" });
+	assert.throws(() => process.kill(backend.pid, 0), { code: "ESRCH" });
+	await assert.rejects(f.output("chunk-1"), { code: "ENOENT" });
+	assert.deepEqual(f.pastes, []);
+	assert.deepEqual(f.notifications, []);
+});
+
+test("silence alone never reaches the backend, including on stop", async (t) => {
+	const f = await fixture(t, "no-audio");
+	await f.f8();
+	await f.waitForOutput("capture");
+	await f.f8();
+	await f.finished();
+	await assert.rejects(f.output("backend"), { code: "ENOENT" });
+	assert.deepEqual(f.pastes, []);
+});
+
 for (const [mode, message, level] of [
 	["recording-error", /permission denied/, "error"],
 	["no-flush", /did not finish writing audio/, "error"],
 	["backend-error", /Model not cached/, "error"],
 	["bad-response", /Invalid response/, "error"],
-	["no-audio", /no audio was recorded/, "warning"],
 ]) {
 	test(`${mode} shows a useful notice, leaves the draft unchanged and cleans up audio`, async (t) => {
 		const f = await fixture(t, mode);
 		await f.f8();
-		if (mode !== "recording-error") {
-			await f.waitForOutput("capture");
-			await f.f8();
-		}
+		const { pid } = await f.waitForOutput("capture");
+		if (mode !== "recording-error") await f.f8();
 		await f.finished();
+		assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
 		assert.deepEqual(f.pastes, []);
 		assert.equal(f.draft.text, "before  after");
 		assert.equal(f.notifications.length, 1);
