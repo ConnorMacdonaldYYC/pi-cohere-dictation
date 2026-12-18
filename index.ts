@@ -15,19 +15,34 @@ const FLUSH_MS = 3_000;
 const KILL_MS = 1_000;
 const TRANSCRIPTION_MS = 90_000;
 
-function runChild(command: string, args: string[], signal: AbortSignal, onAudio?: (data: Buffer) => void) {
+function runChild(command: string, args: string[], signal: AbortSignal, {
+	onAudio, onFailure,
+}: { onAudio?: (data: Buffer) => void; onFailure?: (error: Error) => void } = {}) {
 	const child = spawn(command, args, { stdio: ["pipe", "pipe", "pipe"] });
 	let stdout = "";
 	let stderr = "";
 	let failure: Error | undefined;
 	let flushRequested = false;
+	let exited = false;
 	let flushTimer: ReturnType<typeof setTimeout> | undefined;
 	let killTimer: ReturnType<typeof setTimeout> | undefined;
 
-	function terminate(message?: string) {
-		if (message) failure ??= new Error(message);
+	function fail(error: Error) {
+		if (failure) return;
+		failure = error;
+		onFailure?.(error);
+	}
+
+	function markExited() {
+		exited = true;
 		clearTimeout(flushTimer);
-		if (killTimer !== undefined) return;
+		clearTimeout(killTimer);
+	}
+
+	function terminate(message?: string) {
+		if (message) fail(new Error(message));
+		clearTimeout(flushTimer);
+		if (exited || killTimer !== undefined) return;
 		child.kill("SIGTERM");
 		killTimer = setTimeout(() => child.kill("SIGKILL"), KILL_MS);
 	}
@@ -37,23 +52,25 @@ function runChild(command: string, args: string[], signal: AbortSignal, onAudio?
 		child.stdin.on("error", () => {}); // q can race an already closed FFmpeg.
 		if (onAudio) child.stdout.on("data", onAudio);
 		else child.stdout.setEncoding("utf8").on("data", (text: string) => {
+			if (failure || signal.aborted) return;
 			if (stdout.length + text.length <= 128_000) stdout += text;
 			else terminate("Subprocess produced too much output.");
 		});
 		child.stderr.setEncoding("utf8").on("data", (text: string) => {
 			stderr = (stderr + text).slice(-4096);
 		});
-		child.on("error", (error) => { failure ??= error; });
-		if (onAudio) child.once("exit", (code) => {
-			// A stop requested while stdout is still draining cannot explain an earlier exit.
-			if (code === 0 && !flushRequested) failure ??= new Error("capture ended unexpectedly (exit code 0)");
+		child.on("error", fail);
+		child.once("exit", (code, exitSignal) => {
+			markExited();
+			// stdout can still emit data after exit. Only a successful requested flush may admit PCM.
+			if (code !== 0) fail(new Error(stderr.trim() || `Exit ${code ?? exitSignal}`));
+			else if (onAudio && !flushRequested) fail(new Error("capture ended unexpectedly (exit code 0)"));
 		});
 		child.once("close", (code, exitSignal) => {
 			signal.removeEventListener("abort", abort);
-			clearTimeout(flushTimer);
-			clearTimeout(killTimer);
+			markExited();
+			if (code !== 0) fail(new Error(stderr.trim() || `Exit ${code ?? exitSignal}`));
 			if (failure) reject(failure);
-			else if (code !== 0) reject(new Error(stderr.trim() || `Exit ${code ?? exitSignal}`));
 			else resolve(stdout);
 		});
 	});
@@ -63,7 +80,7 @@ function runChild(command: string, args: string[], signal: AbortSignal, onAudio?
 	return {
 		done,
 		flushRecording() {
-			if (signal.aborted || flushRequested) return;
+			if (signal.aborted || flushRequested || exited) return;
 			flushRequested = true;
 			child.stdin.end("q\n");
 			flushTimer = setTimeout(() => terminate("FFmpeg did not finish writing audio."), FLUSH_MS);
@@ -72,8 +89,8 @@ function runChild(command: string, args: string[], signal: AbortSignal, onAudio?
 }
 
 type Dictation = {
-	listening: boolean;
-	discardPartial?: boolean;
+	captureState: "listening" | "flushing" | "discarding" | "closed";
+	canceled?: boolean;
 	abort: AbortController;
 	flushRecording?: () => void;
 	queue: Buffer[][];
@@ -86,9 +103,9 @@ function errorSummary(error: unknown) {
 		.replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ").trim().slice(-360);
 }
 
-async function transcribe(audio: string, language: string, signal: AbortSignal, onTimeout: () => void) {
-	const backend = runChild(PYTHON, ["-I", "-B", BACKEND, "--audio", audio, "--language", language], signal);
-	const timeout = setTimeout(onTimeout, TRANSCRIPTION_MS);
+async function transcribe(audio: string, language: string, signal: AbortSignal, onFailure: (error: Error) => void) {
+	const backend = runChild(PYTHON, ["-I", "-B", BACKEND, "--audio", audio, "--language", language], signal, { onFailure });
+	const timeout = setTimeout(() => onFailure(new Error("Local transcription timed out.")), TRANSCRIPTION_MS);
 	try {
 		const response = await backend.done;
 		let result: unknown;
@@ -109,21 +126,22 @@ export default function cohereDictation(pi: ExtensionAPI) {
 
 	function updateStatus(dictation: Dictation, ctx: ExtensionContext) {
 		if (dictation.abort.signal.aborted) return;
-		const state = dictation.listening ? "listening" : "not listening";
+		const listening = dictation.captureState === "listening";
+		const state = listening ? "listening" : "not listening";
 		const work = dictation.queue.length ? `transcribing locally (${dictation.queue.length} pending)…`
-			: dictation.listening ? "F8 to stop" : "finishing audio…";
-		const canceled = dictation.discardPartial ? " • partial chunk discarded" : "";
+			: listening ? "F8 to stop" : "finishing audio…";
+		const canceled = dictation.canceled ? " • partial chunk discarded" : "";
 		ctx.ui.setStatus(STATUS, `Dictation: ${state}${canceled} • ${work}`);
 	}
 
-	function stopListening(dictation: Dictation, ctx: ExtensionContext) {
-		dictation.listening = false;
+	function stopListening(dictation: Dictation, ctx: ExtensionContext, mode: "flushing" | "discarding") {
+		if (dictation.captureState !== "closed") dictation.captureState = mode;
 		updateStatus(dictation, ctx);
 		dictation.flushRecording?.();
 	}
 
 	function discardPending(dictation: Dictation) {
-		dictation.listening = false;
+		if (dictation.captureState !== "closed") dictation.captureState = "discarding";
 		dictation.queue.length = 0;
 		dictation.abort.abort();
 	}
@@ -135,10 +153,10 @@ export default function cohereDictation(pi: ExtensionAPI) {
 			await access(PYTHON).catch(() => {
 				throw new Error(`Run ${join(ROOT, "setup.sh")} to install the local runtime and weights.`);
 			});
-			if (!dictation.listening) return;
+			if (dictation.captureState !== "listening") return;
 			signal.throwIfAborted();
 			dir = await mkdtemp(join(tmpdir(), "pi-cohere-dictation-"));
-			if (!dictation.listening) return;
+			if (dictation.captureState !== "listening") return;
 			signal.throwIfAborted();
 			const audio = join(dir, "recording.wav");
 			const device = process.env.PI_DICTATION_AUDIO_DEVICE?.trim() || "default";
@@ -155,9 +173,7 @@ export default function cohereDictation(pi: ExtensionAPI) {
 					while (dictation.queue.length && !signal.aborted) {
 						await writeFile(audio, wav(dictation.queue[0]), { mode: 0o600 });
 						signal.throwIfAborted();
-						const text = await transcribe(audio, language, signal, () => {
-							failTranscription("Local transcription timed out.");
-						});
+						const text = await transcribe(audio, language, signal, failTranscription);
 						try {
 							await rm(audio, { force: true });
 						} catch (error) {
@@ -177,38 +193,40 @@ export default function cohereDictation(pi: ExtensionAPI) {
 					dictation.worker = undefined;
 				}
 			}
-			let acceptingAudio = true;
+			const acceptingAudio = () => dictation.captureState === "listening" || dictation.captureState === "flushing";
 			const chunker = new Chunker((frames) => {
 				// The head stays in the queue until its transcription completes.
 				dictation.queue.push(frames);
 				if (dictation.queue.length === MAX_BACKLOG) {
-					acceptingAudio = false;
 					ctx.ui.notify(`Dictation stopped listening: ${MAX_BACKLOG} chunks pending. Finishing the backlog.`, "warning");
-					stopListening(dictation, ctx);
+					stopListening(dictation, ctx, "discarding");
 				} else updateStatus(dictation, ctx);
 				dictation.worker ??= drain();
-				return acceptingAudio;
+				return acceptingAudio();
 			});
 			const capture = runChild("ffmpeg", [
 				"-hide_banner", "-loglevel", "error", "-nostats", "-stdin",
 				"-f", "avfoundation", "-i", `none:${device}`, "-vn", "-ac", "1", "-ar", "16000",
 				"-c:a", "pcm_s16le", "-flush_packets", "1", "-f", "s16le", "pipe:1",
-			], signal, (data) => {
-				if (acceptingAudio && !dictation.discardPartial && !signal.aborted) chunker.write(data);
+			], signal, {
+				onAudio: (data) => { if (acceptingAudio()) chunker.write(data); },
+				onFailure: (error) => {
+					if (signal.aborted) return;
+					dictation.captureState = "discarding";
+					updateStatus(dictation, ctx);
+					ctx.ui.notify(`Dictation: FFmpeg recording failed: ${errorSummary(error)}. Check ffmpeg, the audio device, and your terminal’s microphone permission.`, "error");
+				},
 			});
 			dictation.flushRecording = capture.flushRecording;
-			const captureFinished = await capture.done.then(() => true, (error) => {
-				if (!signal.aborted) ctx.ui.notify(`Dictation: FFmpeg recording failed: ${errorSummary(error)}. Check ffmpeg, the audio device, and your terminal’s microphone permission.`, "error");
-				return false;
-			});
+			const captureFinished = await capture.done.then(() => true, () => false);
 			dictation.flushRecording = undefined;
-			dictation.listening = false;
-			if (captureFinished && acceptingAudio && !dictation.discardPartial && !signal.aborted) chunker.finish();
+			if (captureFinished && acceptingAudio()) chunker.finish();
+			dictation.captureState = "closed";
 			updateStatus(dictation, ctx);
 		} catch (error) {
 			if (!signal.aborted) ctx.ui.notify(`Dictation: ${errorSummary(error)}`, "error");
 		} finally {
-			dictation.listening = false;
+			dictation.captureState = "closed";
 			await dictation.worker;
 			try {
 				if (dir) await rm(dir, { recursive: true, force: true });
@@ -224,7 +242,7 @@ export default function cohereDictation(pi: ExtensionAPI) {
 	function toggle(ctx: ExtensionContext) {
 		if (shuttingDown || ctx.mode !== "tui") return;
 		if (active) {
-			if (active.listening && !active.abort.signal.aborted) stopListening(active, ctx);
+			if (active.captureState === "listening") stopListening(active, ctx, "flushing");
 			else ctx.ui.notify("Dictation is busy finishing the previous session.", "info");
 			return;
 		}
@@ -232,7 +250,7 @@ export default function cohereDictation(pi: ExtensionAPI) {
 			ctx.ui.notify("Dictation requires macOS and FFmpeg with AVFoundation.", "error");
 			return;
 		}
-		const dictation: Dictation = { listening: true, abort: new AbortController(), queue: [], done: Promise.resolve() };
+		const dictation: Dictation = { captureState: "listening", abort: new AbortController(), queue: [], done: Promise.resolve() };
 		active = dictation;
 		updateStatus(dictation, ctx);
 		dictation.done = runDictation(dictation, ctx);
@@ -247,8 +265,8 @@ export default function cohereDictation(pi: ExtensionAPI) {
 				case "": toggle(ctx); break;
 				case "cancel":
 					if (active && !active.abort.signal.aborted) {
-						active.discardPartial = true;
-						stopListening(active, ctx);
+						active.canceled = true;
+						stopListening(active, ctx, "discarding");
 					} else ctx.ui.notify("No dictation is active.", "info");
 					break;
 				default: ctx.ui.notify("Usage: /dictate [cancel]", "warning");

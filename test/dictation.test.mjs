@@ -105,7 +105,11 @@ async function fixture(t, testMode) {
 		reply: (index, text) => publish(`reply-${index}.json`, JSON.stringify({ text })),
 		failCapture: () => publish("capture-error", ""),
 		endCapture: () => publish("capture-eof", ""),
+		splitCaptureExit: () => publish("capture-split-exit", ""),
+		lateOutput: (name, data) => publish(`${name}-late`, data),
+		releaseOutput: (name) => publish(`${name}-release`, ""),
 		failBackend: (index) => publish(`backend-error-${index}`, "Model unavailable (test fixture)"),
+		overflowBackend: (index) => publish(`backend-overflow-${index}`, ""),
 		f8: () => shortcuts.get("f8")(ctx),
 		command: (args) => commands.get("dictate").handler(args, ctx),
 		commandHelp: commands.get("dictate").description,
@@ -359,6 +363,44 @@ test("unsolicited FFmpeg exit with code 0 reports capture failure and drains onl
 	await assert.rejects(f.output("chunk-2"), { code: "ENOENT" });
 });
 
+test("unsolicited capture exit rejects trailing PCM before close and preserves the completed backlog", async (t) => {
+	const f = await fixture(t, "scripted");
+	await f.f8();
+	await f.feed(pcm(100, 4000), pcm(400), pcm(200, 4000), pcm(400), pcm(300, 4000));
+	await f.waitForOutput("chunk-0");
+	await until(() => f.status.at(-1)?.includes("2 pending"));
+	await f.splitCaptureExit();
+	try {
+		await until(() => f.status.at(-1)?.startsWith("Dictation: not listening"));
+		assert.match(f.status.at(-1), /2 pending/);
+		await f.f8();
+		assert.match(f.notifications.at(-1).message, /busy/);
+		await f.lateOutput("capture", pcm(400)); // Would complete the partial phrase.
+		await f.waitForOutput("capture-late");
+		await f.reply(0, "first");
+		assert.equal((await f.waitForOutput("chunk-1")).voiced, 3200);
+		await f.reply(1, "second");
+		await f.reply(2, "unwanted partial"); // Let a buggy extra backend finish promptly.
+		await until(() => f.pastes.length >= 2);
+		assert.notEqual(f.status.at(-1), undefined, "cleanup still waits for capture close");
+	} finally {
+		await f.releaseOutput("capture");
+	}
+	await f.finished();
+	assert.deepEqual(f.pastes, ["first", " second"]);
+	assert.deepEqual(f.notifications.filter(({ level }) => level === "error").map(({ message }) => /FFmpeg.*unexpectedly/.test(message)), [true]);
+	await assert.rejects(f.output("chunk-2"), { code: "ENOENT" });
+
+	await f.f8();
+	assert.match(f.status.at(-1), /^Dictation: listening/);
+	await f.reply(2, "fresh session");
+	await f.feed(pcm(80, 6000), pcm(400));
+	assert.equal((await f.waitForOutput("chunk-2")).voiced, 1280);
+	await f.f8();
+	await f.finished();
+	assert.deepEqual(f.pastes, ["first", " second", "fresh session"]);
+});
+
 test("transcription failure stops capture and discards queued and partial audio", async (t) => {
 	const f = await fixture(t, "scripted");
 	await f.f8();
@@ -372,6 +414,49 @@ test("transcription failure stops capture and discards queued and partial audio"
 	assert.deepEqual(f.notifications, [{ message: "Dictation: Model unavailable (test fixture)", level: "error" }]);
 	assert.deepEqual(f.pastes, []);
 	await assert.rejects(f.output("chunk-1"), { code: "ENOENT" });
+});
+
+test("backend output overflow stops capture and discards pending audio before backend close", async (t) => {
+	const f = await fixture(t, "scripted-late");
+	await f.f8();
+	const capture = await f.waitForOutput("capture");
+	await f.feed(pcm(100, 4000), pcm(400), pcm(200, 4000), pcm(400), pcm(300, 4000));
+	await f.waitForOutput("chunk-0");
+	await until(() => f.status.at(-1)?.includes("2 pending"));
+	await f.overflowBackend(0);
+	try {
+		await until(() => f.status.at(-1)?.includes("discarding pending audio"));
+		assert.deepEqual(f.notifications, [{ message: "Dictation: Subprocess produced too much output.", level: "error" }]);
+		await f.waitForOutput("late-audio"); // FFmpeg emits a final pause on SIGTERM.
+		await until(() => {
+			try { process.kill(capture.pid, 0); } catch (error) {
+				if (error.code === "ESRCH") return true;
+				throw error;
+			}
+			return false;
+		});
+		await f.f8();
+		assert.match(f.notifications.at(-1).message, /busy/);
+		assert.equal((await f.audioDirectories()).length, 1, "cleanup still waits for backend close");
+		await f.lateOutput("backend-0", JSON.stringify({ text: "late transcript" }));
+		await f.waitForOutput("backend-0-late");
+		assert.deepEqual(f.pastes, []);
+	} finally {
+		await f.releaseOutput("backend-0");
+	}
+	await f.finished();
+	assert.deepEqual(f.pastes, []);
+	assert.equal(f.notifications.filter(({ level }) => level === "error").length, 1);
+	await assert.rejects(f.output("chunk-1"), { code: "ENOENT" });
+
+	await f.f8();
+	assert.match(f.status.at(-1), /^Dictation: listening/);
+	await f.feed(pcm(80, 6000), pcm(400));
+	assert.equal((await f.waitForOutput("chunk-1")).voiced, 1280);
+	await f.reply(1, "fresh session");
+	await f.f8();
+	await f.finished();
+	assert.deepEqual(f.pastes, ["fresh session"]);
 });
 
 test("transcription timeout stops capture before a slow backend exits", async (t) => {

@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-const { existsSync, statSync, writeFileSync, readFileSync } = require("node:fs");
+const { spawn } = require("node:child_process");
+const { existsSync, statSync, writeFileSync, readFileSync, unlinkSync } = require("node:fs");
 const { dirname, join } = require("node:path");
 
 const args = process.argv.slice(2);
@@ -7,6 +8,27 @@ const root = process.env.PI_DICTATION_TEST_ROOT;
 const mode = process.env.PI_DICTATION_TEST_MODE;
 const scripted = mode === "scripted" || mode === "scripted-late";
 const record = (name, value) => writeFileSync(join(root, name), JSON.stringify(value));
+
+// A descendant can keep the stdout pipe open after the direct child has exited.
+// A watchdog prevents a failed test from leaving the helper alive indefinitely.
+if (args[0] === "--hold-stdout") {
+	const name = args[1];
+	let wrote = false;
+	const deadline = Date.now() + 15_000;
+	const poll = setInterval(() => {
+		const file = join(root, `${name}-late`);
+		if (!wrote && existsSync(file)) {
+			wrote = true;
+			process.stdout.write(readFileSync(file), () => record(`${name}-late.json`, true));
+		}
+		if (existsSync(join(root, `${name}-release`)) || Date.now() >= deadline) clearInterval(poll);
+	}, 5);
+	return;
+}
+
+const holdStdout = (name) => spawn(process.execPath, [__filename, "--hold-stdout", name], {
+	stdio: ["ignore", "inherit", "ignore"],
+}).unref();
 
 if (args.includes("avfoundation")) {
 	const flush = () => {
@@ -25,17 +47,23 @@ if (args.includes("avfoundation")) {
 		console.error("Microphone permission denied (test fixture)");
 		process.exitCode = 1;
 	} else {
-		let next = 0;
+		const cursor = join(root, "next-pcm.json");
+		let next = existsSync(cursor) ? JSON.parse(readFileSync(cursor, "utf8")) : 0;
 		const poll = scripted ? setInterval(() => {
 			const file = join(root, `pcm-${next}`);
 			if (existsSync(file)) {
-				next++;
+				record("next-pcm.json", ++next);
 				process.stdout.write(readFileSync(file));
 			}
 			const failed = existsSync(join(root, "capture-error"));
-			if (failed || existsSync(join(root, "capture-eof"))) {
+			const splitExit = existsSync(join(root, "capture-split-exit"));
+			if (failed || splitExit || existsSync(join(root, "capture-eof"))) {
 				clearInterval(poll);
 				process.stdin.pause();
+				if (splitExit) {
+					unlinkSync(join(root, "capture-split-exit"));
+					holdStdout("capture");
+				}
 				if (failed) {
 					console.error("Audio device disconnected (test fixture)");
 					process.exitCode = 1;
@@ -84,7 +112,10 @@ if (args.includes("avfoundation")) {
 		const wait = setInterval(() => {
 			const reply = join(root, `reply-${index}.json`);
 			const error = join(root, `backend-error-${index}`);
-			if (existsSync(error)) {
+			if (existsSync(join(root, `backend-overflow-${index}`))) {
+				holdStdout(`backend-${index}`);
+				process.stdout.write("x".repeat(128_001));
+			} else if (existsSync(error)) {
 				console.error(readFileSync(error, "utf8"));
 				process.exitCode = 1;
 			} else if (existsSync(reply)) {
