@@ -598,9 +598,18 @@ test("transcription failure stops capture and discards queued and partial audio"
 	await f.feed(pcm(100, 4000), pcm(400), pcm(200, 4000), pcm(400), pcm(300, 4000));
 	await f.waitForOutput("chunk-0");
 	await until(() => f.status.at(-1)?.includes("2 pending"));
-	await f.failBackend(0);
+	await f.holdCaptureOnTerm();
+	try {
+		await f.failBackend(0);
+		await f.waitForOutput("capture-term");
+		assert.doesNotThrow(() => process.kill(pid, 0));
+		assert.equal(f.status.at(-1), "Dictation: stopping microphone… • discarding pending audio…");
+	} finally {
+		await f.releaseCaptureOnTerm();
+	}
 	await f.finished();
 	assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+	assert.equal(f.status.at(-2), "Dictation: not listening • discarding pending audio…");
 	assert.deepEqual(f.notifications, [{ message: "Dictation: Model unavailable (test fixture)", level: "error" }]);
 	assert.deepEqual(f.pastes, []);
 	await assert.rejects(f.output("chunk-1"), { code: "ENOENT" });

@@ -6,7 +6,7 @@ Add speech to text dictation to your pi harness. Runs with a local trnascription
 
 ## What
 
-`pi-cohere-dictation` is a Pi extension for the interactive terminal. Press **F8** once and speak in phrases. Transcripts appear at the current cursor while dictation keeps listening. Press **F8** again to stop listening and finish any pending speech. The footer shows whether dictation is listening or processing. Dictation never submits your draft and does not run in RPC or print mode.
+`pi-cohere-dictation` is a Pi extension for the interactive terminal. Press **F8** once and speak in phrases. Transcripts are inserted at the current cursor while dictation keeps listening, without replacing any text already in your draft. Press **F8** again to stop listening and finish any pending speech. The footer shows whether dictation is listening or processing. Dictation never submits your draft and does not run in RPC or print mode.
 
 ## How
 
@@ -40,7 +40,7 @@ Use these in Pi’s interactive terminal, not in your shell:
 
 Only one dictation session can run at a time. If the backlog reaches **20 completed chunks**, including the one being transcribed, dictation warns you and stops listening. It finishes those chunks before you can start another session. Any audio beyond that point is discarded. When you cancel or the backlog fills, the footer shows “stopping microphone” until capture exits.
 
-If capture fails (for example, because a microphone disconnects), Pi reports the error, stops listening, and finishes completed chunks. If transcription fails or exceeds its **90-second timeout**, Pi reports the error, stops listening, and discards all pending audio. Neither failure removes text already inserted.
+If capture fails (for example, because a microphone disconnects), Pi reports the error, stops listening, and finishes completed chunks. If transcription fails or exceeds its **90-second timeout**, Pi reports the error, stops capture, and discards all pending audio. If capture is still running, the footer shows “stopping microphone” until it exits. Neither failure removes text already inserted.
 
 ### Configuration
 

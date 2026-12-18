@@ -127,6 +127,7 @@ function runChild(command: string, args: string[], signal: AbortSignal, {
 type Dictation = {
 	captureState: "listening" | "flushing" | "discarding" | "closed";
 	canceled?: boolean;
+	transcriptionFailed?: boolean;
 	microphoneRunning?: boolean;
 	abort: AbortController;
 	stopRecording?: (mode: "drain" | "discard") => void;
@@ -162,12 +163,13 @@ export default function cohereDictation(pi: ExtensionAPI) {
 	let shuttingDown = false;
 
 	function updateStatus(dictation: Dictation, ctx: ExtensionContext) {
-		if (dictation.abort.signal.aborted) return;
+		if (shuttingDown || (dictation.abort.signal.aborted && !dictation.transcriptionFailed)) return;
 		const listening = dictation.captureState === "listening";
 		const state = listening ? "listening" : dictation.microphoneRunning ? "stopping microphone…" : "not listening";
-		const work = dictation.queue.length ? `transcribing locally (${dictation.queue.length} pending)…`
+		const work = dictation.transcriptionFailed ? "discarding pending audio…"
+			: dictation.queue.length ? `transcribing locally (${dictation.queue.length} pending)…`
 			: listening ? "F8 to stop" : "finishing audio…";
-		const canceled = dictation.canceled ? " • partial chunk discarded" : "";
+		const canceled = dictation.canceled && !dictation.transcriptionFailed ? " • partial chunk discarded" : "";
 		ctx.ui.setStatus(STATUS, `Dictation: ${state}${canceled} • ${work}`);
 	}
 
@@ -201,8 +203,9 @@ export default function cohereDictation(pi: ExtensionAPI) {
 			let inserted = false;
 			function failTranscription(error: unknown) {
 				if (signal.aborted) return;
+				dictation.transcriptionFailed = true;
 				discardPending(dictation);
-				ctx.ui.setStatus(STATUS, "Dictation: not listening • discarding pending audio…");
+				updateStatus(dictation, ctx);
 				ctx.ui.notify(`Dictation: ${errorSummary(error)}`, "error");
 			}
 			async function drain() {
@@ -264,7 +267,7 @@ export default function cohereDictation(pi: ExtensionAPI) {
 			dictation.stopRecording = undefined;
 			if (captureFinished && acceptingAudio()) chunker.finish();
 			dictation.captureState = "closed";
-			updateStatus(dictation, ctx);
+			if (!signal.aborted) updateStatus(dictation, ctx);
 		} catch (error) {
 			if (!signal.aborted) ctx.ui.notify(`Dictation: ${errorSummary(error)}`, "error");
 		} finally {
