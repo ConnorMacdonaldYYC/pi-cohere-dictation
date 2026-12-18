@@ -16,8 +16,8 @@ const KILL_MS = 1_000;
 const TRANSCRIPTION_MS = 90_000;
 
 function runChild(command: string, args: string[], signal: AbortSignal, {
-	onAudio, onFailure, onExit,
-}: { onAudio?: (data: Buffer) => void; onFailure?: (error: Error) => void; onExit?: () => void } = {}) {
+	onAudio, onFailure, onExit, onDrainTimeout,
+}: { onAudio?: (data: Buffer) => void; onFailure?: (error: Error) => void; onExit?: () => void; onDrainTimeout?: () => void } = {}) {
 	const child = spawn(command, args, { stdio: ["pipe", "pipe", "pipe"] });
 	let stdout = "";
 	let stderr = "";
@@ -117,8 +117,10 @@ function runChild(command: string, args: string[], signal: AbortSignal, {
 			child.stdin.end("q\n");
 			flushTimer = setTimeout(() => {
 				// Bound pipe draining even after a successful exit; keep PCM already received.
-				if (exited) disposeStreams();
-				else terminate("FFmpeg did not finish writing audio.");
+				if (exited) {
+					onDrainTimeout?.();
+					disposeStreams();
+				} else terminate("FFmpeg did not finish writing audio.");
 			}, FLUSH_MS);
 		},
 	};
@@ -250,6 +252,7 @@ export default function cohereDictation(pi: ExtensionAPI) {
 				"-c:a", `pcm_${PCM.rawFormat}`, "-flush_packets", "1", "-f", PCM.rawFormat, "pipe:1",
 			], signal, {
 				onAudio: (data) => { if (acceptingAudio()) chunker.write(data); },
+				onDrainTimeout: () => ctx.ui.notify("Dictation: audio drain timed out; the final chunk may be truncated.", "warning"),
 				onExit: () => {
 					dictation.microphoneRunning = false;
 					if (dictation.captureState !== "listening") updateStatus(dictation, ctx);
@@ -258,7 +261,7 @@ export default function cohereDictation(pi: ExtensionAPI) {
 					if (signal.aborted) return;
 					dictation.captureState = "discarding";
 					updateStatus(dictation, ctx);
-					ctx.ui.notify(`Dictation: FFmpeg recording failed: ${errorSummary(error)}. Check ffmpeg, the audio device, and your terminal’s microphone permission.`, "error");
+					ctx.ui.notify(`Dictation: FFmpeg capture failed: ${errorSummary(error)}. Check ffmpeg, the audio device, and your terminal’s microphone permission.`, "error");
 				},
 			});
 			dictation.microphoneRunning = true;

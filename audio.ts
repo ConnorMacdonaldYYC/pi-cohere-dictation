@@ -1,7 +1,8 @@
 export const PCM = { sampleRate: 16_000, channels: 1, bytesPerSample: 2, rawFormat: "s16le" } as const;
 const BLOCK_ALIGN = PCM.channels * PCM.bytesPerSample;
 const BYTE_RATE = PCM.sampleRate * BLOCK_ALIGN;
-const FRAME_MS = 20;
+// Use short sound-level windows to reduce boundary quantization.
+const FRAME_MS = 1;
 const FRAME_BYTES = BYTE_RATE * FRAME_MS / 1000;
 const PAUSE_FRAMES = 400 / FRAME_MS;
 const MAX_PHRASE_FRAMES = 15_000 / FRAME_MS;

@@ -230,6 +230,49 @@ test("speech resuming before 400 ms stays together; exactly 400 ms ends it with 
 	assert.deepEqual(f.pastes, ["kept together"]);
 });
 
+test("sustained silence stays idle while listening and quiet speech can resume capture", async (t) => {
+	const f = await fixture(t, "scripted");
+	await f.f8();
+	await f.feed(pcm(2000), pcm(200, 499));
+	await f.waitForOutput("next-pcm");
+	await sleep(100);
+	assert.match(f.status.at(-1), /listening/);
+	await assert.rejects(f.output("chunk-0"), { code: "ENOENT" });
+	await f.feed(pcm(100, 600), pcm(400));
+	assert.deepEqual(await f.waitForOutput("chunk-0").then(({ samples, voiced }) => ({ samples, voiced })), { samples: 4800, voiced: 3200 });
+	await f.reply(0, "quiet speech");
+	await f.f8();
+	await f.finished();
+	assert.deepEqual(f.pastes, ["quiet speech"]);
+});
+
+test("pause and phrase limits work when speech starts between 20 ms frames", async (t) => {
+	const f = await fixture(t, "scripted");
+	await f.f8();
+	await f.feed(pcm(101, 4000), pcm(400), pcm(100, 4000));
+	assert.equal((await f.waitForOutput("chunk-0")).voiced, 1616);
+	await f.reply(0, "first");
+	await f.f8();
+	assert.equal((await f.waitForOutput("chunk-1")).voiced, 1600);
+	await f.reply(1, "second");
+	await f.finished();
+});
+
+test("the phrase limit excludes leading silence between 20 ms boundaries", async (t) => {
+	const f = await fixture(t, "scripted");
+	await f.f8();
+	await f.feed(pcm(19), pcm(14981, 4000));
+	await f.feed(pcm(18, 4000));
+	await f.waitForOutput("next-pcm");
+	await sleep(100);
+	await assert.rejects(f.output("chunk-0"), { code: "ENOENT" });
+	await f.feed(pcm(1, 4000));
+	assert.equal((await f.waitForOutput("chunk-0")).voiced, 240000);
+	await f.reply(0, "at the cap");
+	await f.f8();
+	await f.finished();
+});
+
 test("15 seconds of speech splits exactly, overlapping a little audio without emitting padding alone", async (t) => {
 	const f = await fixture(t, "scripted");
 	await f.f8();
@@ -330,7 +373,7 @@ test("backlog stops capture at exactly 20 completed chunks including the blocked
 	await assert.rejects(f.output("chunk-20"), { code: "ENOENT" });
 });
 
-test("non-TUI handlers never start recording or touch the UI", async (t) => {
+test("non-TUI handlers never start capture or touch the UI", async (t) => {
 	const f = await fixture(t, "success");
 	for (const mode of ["rpc", "print"]) {
 		f.ctx.mode = mode;
@@ -507,7 +550,7 @@ test("normal stop finishes received PCM even if inherited stdout stays open", as
 		await until(() => f.status.at(-1) === undefined, 5000);
 		assert.equal((await f.output("chunk-0")).voiced, 1280);
 		assert.deepEqual(f.pastes, ["received before the deadline"]);
-		assert.deepEqual(f.notifications, []);
+		assert.ok(f.notifications.some(({ level, message }) => level === "warning" && /audio.*truncat/i.test(message)));
 		assert.deepEqual(await f.audioDirectories(), []);
 		await f.f8();
 		assert.match(f.status.at(-1), /^Dictation: listening/);
@@ -525,7 +568,7 @@ test("capture failure reports the error and drains only completed chunks", async
 	await f.failCapture();
 	await until(() => f.notifications.length > 0);
 	assert.equal(f.notifications[0].level, "error");
-	assert.match(f.notifications[0].message, /FFmpeg recording failed: Audio device disconnected/);
+	assert.match(f.notifications[0].message, /FFmpeg capture failed: Audio device disconnected/);
 	assert.match(f.status.at(-1), /not listening.*2 pending/);
 	assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
 	await f.reply(0, "first");
@@ -797,7 +840,7 @@ test("silence alone never reaches the backend, including on stop", async (t) => 
 });
 
 for (const [mode, message, level] of [
-	["recording-error", /permission denied/, "error"],
+	["capture-error", /permission denied/, "error"],
 	["no-flush", /did not finish writing audio/, "error"],
 	["backend-error", /Model not cached/, "error"],
 	["bad-response", /Invalid response/, "error"],
@@ -806,7 +849,7 @@ for (const [mode, message, level] of [
 		const f = await fixture(t, mode);
 		await f.f8();
 		const { pid } = await f.waitForOutput("capture");
-		if (mode !== "recording-error") await f.f8();
+		if (mode !== "capture-error") await f.f8();
 		await f.finished();
 		assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
 		assert.deepEqual(f.pastes, []);

@@ -47,7 +47,7 @@ if (args.includes("avfoundation")) {
 		for (let i = 0; i < speech.length; i += 2) speech.writeInt16LE(4000, i);
 		process.stdout.write(Buffer.concat([speech, Buffer.alloc(12800)]));
 	}
-	if (mode === "recording-error") {
+	if (mode === "capture-error") {
 		record("capture.json", { args, pid: process.pid });
 		console.error("Microphone permission denied (test fixture)");
 		process.exitCode = 1;

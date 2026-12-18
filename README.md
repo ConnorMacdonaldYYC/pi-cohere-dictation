@@ -2,7 +2,7 @@
 
 ## Why
 
-Add speech to text dictation to your pi harness. Runs with a local trnascription model so your data does not leave you deivce and the transcription does not waste your tokens.
+Add speech-to-text dictation to your Pi harness. Capture and transcription run locally, without sending audio to a service or using model-provider tokens for transcription.
 
 ## What
 
@@ -10,7 +10,7 @@ Add speech to text dictation to your pi harness. Runs with a local trnascription
 
 ## How
 
-FFmpeg captures microphone audio continuously using macOS AVFoundation. A chunk ends at whichever comes first: 400 ms of detected silence after speech, or 15 seconds elapsed since the phrase began. The 15-second cap includes short pauses under 400 ms but excludes leading silence and any overlap from the previous chunk. Silence alone produces no chunks. Detection uses sound level, so background noise or very quiet speech can affect splits. Small amounts of audio around the boundaries help avoid clipping, but can occasionally repeat a word. A local Python process transcribes each chunk in order, and Pi prefixes each subsequent nonempty transcript with a space. Setup downloads the model; dictation itself works offline.
+FFmpeg captures microphone audio continuously using macOS AVFoundation. A chunk ends at whichever comes first: 400 ms of detected silence after speech, or 15 seconds elapsed since the phrase began. The 15-second cap includes short pauses under 400 ms but excludes leading silence and any overlap from the previous chunk. Silence alone produces no chunks. Detection measures sound levels in 1 ms windows, so timing is approximate and background noise or very quiet speech can affect splits. Small amounts of audio around the boundaries help avoid clipping, but can occasionally repeat a word. A local Python process transcribes each chunk in order, and Pi prefixes each subsequent nonempty transcript with a space. Setup downloads the model; dictation itself works offline.
 
 ### Quickstart
 
